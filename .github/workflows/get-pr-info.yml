@@ -107,17 +107,30 @@ jobs:
               pull_number,
             });
 
+            if (!pr.merge_commit_sha) {
+              core.setFailed(
+                `Pull request #${pull_number} has no GitHub merge commit (mergeable state: ${pr.mergeable_state || "unknown"}). Resolve merge conflicts and retry.`
+              );
+              return;
+            }
+
             const { data: head_commit } = await github.rest.repos.getCommit({
               owner: pr.head.repo.owner.login,
               repo: pr.head.repo.name,
               ref: pr.head.ref
             });
 
-            const { data: merge_commit } = await github.rest.repos.getCommit({
+            const merge_commit_response = await github.rest.repos.getCommit({
               owner: pr.base.repo.owner.login,
               repo: pr.base.repo.name,
               ref: pr.merge_commit_sha,
             });
+            const merge_commit = merge_commit_response && merge_commit_response.data;
+
+            if (!merge_commit || !Array.isArray(merge_commit.parents) || merge_commit.parents.length === 0) {
+              core.setFailed(`GitHub did not return a merge commit with parents for pull request #${pull_number}.`);
+              return;
+            }
 
             const { data: files } = await github.rest.pulls.listFiles({
               owner: context.repo.owner,

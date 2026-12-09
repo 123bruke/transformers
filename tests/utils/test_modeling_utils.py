@@ -2248,6 +2248,75 @@ class ModelUtilsTest(TestCasePlus):
             self.assertEqual(len(cm.records), 1)
             self.assertTrue(cm.records[0].message.startswith("Unknown quantization type, got"))
 
+    def test_mixed_quantization_config(self):
+        from transformers.conversion_mapping import get_checkpoint_conversion_mapping
+        from transformers.quantizers.auto import AutoHfQuantizer, AutoQuantizationConfig, get_hf_quantizer
+        from transformers.quantizers.quantizer_mixed import MixedHfQuantizer
+        from transformers.utils.quantization_config import MixedQuantizationConfig, QuantizationMethod
+
+        quantization_config = {
+            "*.layers.[6-9].mlp.experts.*": {
+                "quant_method": "fp8",
+                "weight_block_size": [1, 32],
+                "dequantize": True,
+            },
+            "*.layers.1[01].mlp.experts.*": {
+                "quant_method": "fp8",
+                "weight_block_size": [1, 32],
+                "dequantize": True,
+            },
+            "*.layers.[0-5].mlp.experts.*": {"quant_method": "nvfp4", "dequantize": True},
+        }
+
+        self.assertTrue(AutoHfQuantizer.supports_quant_method(quantization_config))
+        config = AutoQuantizationConfig.from_dict(quantization_config)
+        self.assertIsInstance(config, MixedQuantizationConfig)
+        self.assertEqual(config.quant_method, QuantizationMethod.MIXED)
+        self.assertEqual(config.quantization_configs, quantization_config)
+        self.assertTrue(config.dequantize)
+        self.assertIsInstance(AutoHfQuantizer.from_config(config), MixedHfQuantizer)
+        self.assertIsInstance(AutoQuantizationConfig.from_dict(config.to_dict()), MixedQuantizationConfig)
+        model_config = PreTrainedConfig()
+        model_config.quantization_config = quantization_config
+        hf_quantizer, _, _ = get_hf_quantizer(model_config, None, "cpu", True, {})
+        self.assertIsInstance(hf_quantizer, MixedHfQuantizer)
+
+        model = mock.Mock()
+        model.config.model_type = "inkling2_text"
+        original_conversions = get_checkpoint_conversion_mapping("inkling2_text")
+        mixed_conversions = hf_quantizer.update_weight_conversions(original_conversions, model)
+        expert_source_patterns = {
+            r"mlp\.experts\.w13_weight",
+            r"mlp\.experts\.w13_weight_scale",
+            r"mlp\.experts\.w13_weight_amax",
+            r"mlp\.experts\.w13_weight_outer_scale_denominator",
+            r"mlp\.experts\.w2_weight",
+            r"mlp\.experts\.w2_weight_scale",
+            r"mlp\.experts\.w2_weight_amax",
+            r"mlp\.experts\.w2_weight_outer_scale_denominator",
+        }
+        original_expert_converters = [
+            converter
+            for converter in original_conversions
+            if set(converter._original_source_patterns) & expert_source_patterns
+        ]
+        mixed_expert_converters = [
+            converter
+            for converter in mixed_conversions
+            if set(converter._original_source_patterns) & expert_source_patterns
+        ]
+        self.assertEqual(len(original_expert_converters), 4)
+        self.assertEqual(len(mixed_expert_converters), 2)
+        self.assertEqual(
+            {converter._original_source_patterns[0] for converter in mixed_expert_converters},
+            {r"mlp\.experts\.w13_weight", r"mlp\.experts\.w2_weight"},
+        )
+        self.assertTrue(all(len(converter._original_source_patterns) == 4 for converter in mixed_expert_converters))
+
+        quantization_config["*.layers.[0-5].mlp.experts.*"]["dequantize"] = False
+        with self.assertRaisesRegex(ValueError, "dequantize=True"):
+            AutoQuantizationConfig.from_dict(quantization_config)
+
     @parameterized.expand([("Qwen/Qwen2.5-3B-Instruct", 10), ("meta-llama/Llama-2-7b-chat-hf", 10)])
     @slow
     @require_torch_accelerator
